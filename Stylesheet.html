@@ -56,6 +56,25 @@
     line-height: 1.2;
     white-space: nowrap;
   }
+  .cal-day-col {
+    min-height: 112px;
+  }
+  .cal-event-chip {
+    transition: transform 0.1s ease, box-shadow 0.1s ease;
+  }
+  .cal-event-chip:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+  }
+  .cal-timeline-track {
+    background-image: repeating-linear-gradient(
+      to right,
+      rgba(148, 163, 184, 0.18) 0,
+      rgba(148, 163, 184, 0.18) 1px,
+      transparent 1px,
+      transparent 9.0909%
+    );
+  }
   @media print {
     .no-print { display: none !important; }
     body { background: #ffffff; }

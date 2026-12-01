@@ -326,6 +326,54 @@
       </section>
 
       <!-- =================================================================== -->
+      <!-- VIEW: TEAM SCHEDULE & CALENDAR                                      -->
+      <!-- =================================================================== -->
+      <section id="view-calendar" class="hidden space-y-4">
+        <div class="bpm-card p-4 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="flex flex-wrap items-center gap-2">
+              <div class="inline-flex rounded-lg border border-slate-300 bg-white overflow-hidden text-xs font-semibold">
+                <button type="button" data-action="cal-prev" class="px-2.5 py-2 hover:bg-slate-50 border-r border-slate-200" title="Previous"><i class="fas fa-chevron-left"></i></button>
+                <button type="button" data-action="cal-today" class="px-3 py-2 hover:bg-slate-50 border-r border-slate-200">Today</button>
+                <button type="button" data-action="cal-next" class="px-2.5 py-2 hover:bg-slate-50" title="Next"><i class="fas fa-chevron-right"></i></button>
+              </div>
+              <h2 id="cal-range-label" class="text-sm sm:text-base font-extrabold text-slate-900 ml-1">Team Schedule</h2>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2">
+              <div id="cal-mode-tabs" class="inline-flex bg-slate-100 p-1 rounded-lg text-xs font-semibold">
+                <button type="button" data-action="cal-mode" data-mode="week" class="px-3 py-1.5 rounded-md bg-white shadow-sm text-slate-900">Week</button>
+                <button type="button" data-action="cal-mode" data-mode="day" class="px-3 py-1.5 rounded-md text-slate-600">Team Day</button>
+                <button type="button" data-action="cal-mode" data-mode="month" class="px-3 py-1.5 rounded-md text-slate-600">Month</button>
+              </div>
+              <button type="button" data-action="open-schedule-modal" class="bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold px-3.5 py-2 rounded-lg flex items-center gap-1.5 shadow-sm">
+                <i class="fas fa-calendar-plus"></i> Schedule Job
+              </button>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
+            <div class="flex flex-wrap items-center gap-2 text-xs">
+              <select id="cal-filter-emp" class="rounded-lg border border-slate-300 text-xs font-semibold px-2.5 py-1.5 bg-white"></select>
+              <select id="cal-filter-prop" class="rounded-lg border border-slate-300 text-xs font-semibold px-2.5 py-1.5 bg-white"></select>
+              <label class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 cursor-pointer font-semibold text-slate-700">
+                <input id="cal-layer-schedule" type="checkbox" checked class="rounded text-blue-600" /> Scheduled
+              </label>
+              <label class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 cursor-pointer font-semibold text-slate-700">
+                <input id="cal-layer-wo" type="checkbox" checked class="rounded text-amber-600" /> Work Orders
+              </label>
+              <label class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 cursor-pointer font-semibold text-slate-700">
+                <input id="cal-layer-logs" type="checkbox" checked class="rounded text-emerald-600" /> Logged Work
+              </label>
+            </div>
+            <div id="cal-team-legend" class="flex flex-wrap items-center gap-1.5 text-[11px]"></div>
+          </div>
+        </div>
+
+        <div id="cal-grid-container" class="space-y-4"></div>
+      </section>
+
+      <!-- =================================================================== -->
       <!-- VIEW: TIME, EXPENSES & RECEIPT LOGGING                              -->
       <!-- =================================================================== -->
       <section id="view-time-expenses" class="hidden space-y-5">
@@ -815,6 +863,24 @@
         <button type="button" data-action="close-modal" class="text-slate-400 hover:text-slate-600"><i class="fas fa-times"></i></button>
       </div>
       <form id="m-entity-form" class="space-y-3 text-xs"></form>
+    </div>
+
+    <!-- Team Schedule Event Modal -->
+    <div id="modal-schedule-event" class="hidden bg-white rounded-2xl shadow-2xl max-w-xl w-full p-6 space-y-4 my-auto">
+      <div class="flex justify-between items-center border-b border-slate-100 pb-3">
+        <h3 id="m-cal-heading" class="text-base font-bold text-slate-900">Schedule Job / Shift</h3>
+        <button type="button" data-action="close-modal" class="text-slate-400 hover:text-slate-600"><i class="fas fa-times"></i></button>
+      </div>
+      <form id="m-cal-form" class="space-y-3 text-xs"></form>
+    </div>
+
+    <!-- Calendar Item Detail Modal -->
+    <div id="modal-calendar-detail" class="hidden bg-white rounded-2xl shadow-2xl max-w-lg w-full p-6 space-y-4 my-auto">
+      <div class="flex justify-between items-center border-b border-slate-100 pb-3">
+        <h3 id="m-cal-detail-heading" class="text-base font-bold text-slate-900">Schedule Details</h3>
+        <button type="button" data-action="close-modal" class="text-slate-400 hover:text-slate-600"><i class="fas fa-times"></i></button>
+      </div>
+      <div id="m-cal-detail-body" class="space-y-3 text-xs"></div>
     </div>
 
   </div>

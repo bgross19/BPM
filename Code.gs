@@ -100,6 +100,12 @@ const SCHEMA = {
     'Reference_Number', 'Paystub_PDF_URL', 'Work_Log_IDs_JSON', 'Expense_IDs_JSON',
     'Paid_By', 'Status'
   ],
+  fact_Schedule: [
+    'Schedule_ID', 'Schedule_Date', 'Start_Time', 'End_Time', 'All_Day',
+    'Employee_ID', 'Employee_Name', 'Property_ID', 'Property_Name',
+    'WO_ID', 'Task_Name', 'Title', 'Notes', 'Status',
+    'Created_By', 'Created_At', 'Updated_At'
+  ],
   archive_fact_Work_Logs: [],
   archive_fact_Material_Expenses: [],
   archive_fact_Work_Orders: [],
@@ -350,6 +356,33 @@ function toYmd(val) {
   return s;
 }
 
+function toHm(val) {
+  if (val === null || val === undefined || val === '') return '';
+  if (val instanceof Date) {
+    if (isNaN(val.getTime())) return '';
+    return Utilities.formatDate(val, getTz(), 'HH:mm');
+  }
+  const s = String(val).trim();
+  if (!s) return '';
+  const m = s.match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+  if (m) {
+    return m[1].padStart(2, '0') + ':' + m[2];
+  }
+  const ampm = s.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+  if (ampm) {
+    let hh = parseInt(ampm[1], 10);
+    const isPm = ampm[3].toUpperCase() === 'PM';
+    if (isPm && hh < 12) hh += 12;
+    if (!isPm && hh === 12) hh = 0;
+    return String(hh).padStart(2, '0') + ':' + ampm[2];
+  }
+  return s;
+}
+
+function isTimeHeader(headerName) {
+  return headerName === 'Start_Time' || headerName === 'End_Time';
+}
+
 function toMonthKey(val) {
   if (!val) return '';
   const s = String(val).trim();
@@ -573,7 +606,9 @@ function getTableData(sheetName, needSheet) {
       const h = headers[c];
       if (!h) continue;
       let cell = rawRow[c];
-      if (cell instanceof Date) {
+      if (isTimeHeader(h)) {
+        cell = toHm(cell);
+      } else if (cell instanceof Date) {
         cell = isDateHeader(h) ? toYmd(cell) : cell.toISOString();
       } else if (isDateHeader(h) && typeof cell === 'string' && cell.trim()) {
         cell = toYmd(cell);
@@ -944,6 +979,11 @@ function buildInitialViewPayload(user, needsPinSetup) {
 function prefetchWorkspaceBundle(token, options) {
   const user = requireAuth(token);
   const opts = options || {};
+  const today = todayYmd();
+  const calParams = {
+    startDate: opts.calendarStart || addDaysYmd(today, -14),
+    endDate: opts.calendarEnd || addDaysYmd(today, 35)
+  };
   if (isAdminRole(user.role)) {
     const settings = getSettingsMap();
     return sanitizeForWire({
@@ -952,6 +992,7 @@ function prefetchWorkspaceBundle(token, options) {
         status: opts.woStatus || 'Open',
         urgency: opts.woUrgency || 'All'
       }),
+      calendar: getTeamCalendarInternal(user, calParams),
       workLogsAndExpenses: getWorkLogsAndExpensesInternal(user, {
         payrollStatus: 'All',
         billingStatus: 'All',
@@ -985,6 +1026,7 @@ function prefetchWorkspaceBundle(token, options) {
       status: opts.woStatus || 'Open',
       urgency: opts.woUrgency || 'All'
     }),
+    calendar: getTeamCalendarInternal(user, calParams),
     workLogsAndExpenses: workData,
     paystubs: paystubs
   });
@@ -1222,9 +1264,19 @@ function buildAuthenticatedBootstrap(user) {
       };
     });
 
+  const empsTbl = getTableData('dim_Employees');
+  const teamMembers = empsTbl.rows
+    .filter(function (e) { return toBool(e.Active, true); })
+    .map(function (e) {
+      return {
+        Employee_ID: String(e.Employee_ID),
+        Name: String(e.Name || ''),
+        Role: String(e.Role || 'Field Crew')
+      };
+    });
+
   if (isAdminRole(user.role)) {
     const ownersTbl = getTableData('dim_Owners');
-    const empsTbl = getTableData('dim_Employees');
     const ratesTbl = getTableData('dim_Billing_Rates');
     return {
       settings: settings,
@@ -1233,6 +1285,7 @@ function buildAuthenticatedBootstrap(user) {
       tasks: activeTasks,
       allTasks: tasksTbl.rows,
       owners: ownersTbl.rows,
+      teamMembers: teamMembers,
       employees: empsTbl.rows.map(function (e) {
         const copy = Object.assign({}, e);
         copy.Has_Pin = Boolean(String(e.Pin_Hash || '').trim());
@@ -1254,6 +1307,7 @@ function buildAuthenticatedBootstrap(user) {
       DISPATCH_EMAIL: settings.DISPATCH_EMAIL
     },
     properties: activeProperties,
+    teamMembers: teamMembers,
     tasks: activeTasks.map(function (t) {
       return { Task_ID: t.Task_ID, Task_Name: t.Task_Name, Category: t.Category };
     }),
@@ -1684,6 +1738,286 @@ function cancelWorkOrder(token, woId) {
     if (!updated) throw new Error('Work Order not found.');
     addAuditLog(user.email, 'CANCEL_WORK_ORDER', 'WorkOrder', woId, 'Cancelled');
     return sanitizeForWire(updated);
+  });
+}
+
+// ============================================================================
+// TEAM SCHEDULE & CALENDAR (3-LAYER COORDINATION VIEW + CRUD)
+// ============================================================================
+
+function getTeamCalendar(token, params) {
+  const user = requireAuth(token);
+  return sanitizeForWire(getTeamCalendarInternal(user, params));
+}
+
+function getTeamCalendarInternal(user, params) {
+  const p = params || {};
+  const today = todayYmd();
+  const startDate = toYmd(p.startDate) || addDaysYmd(today, -14);
+  const endDate = toYmd(p.endDate) || addDaysYmd(today, 35);
+  const admin = isAdminRole(user.role);
+
+  const schedRows = getTableData('fact_Schedule').rows;
+  const woRows = getTableData('fact_Work_Orders').rows;
+  const logRows = getTableData('fact_Work_Logs').rows;
+  const empRows = getTableData('dim_Employees').rows;
+  const propRows = getTableData('Properties').rows;
+
+  const propMetaById = {};
+  propRows.forEach(function (pr) {
+    propMetaById[String(pr.Property_ID)] = {
+      Address: String(pr.Address || ''),
+      Gate_Lock_Notes: String(pr.Gate_Lock_Notes || '')
+    };
+  });
+
+  const teamMembers = empRows
+    .filter(function (e) { return toBool(e.Active, true); })
+    .map(function (e) {
+      return {
+        Employee_ID: String(e.Employee_ID),
+        Name: String(e.Name || ''),
+        Role: String(e.Role || 'Field Crew')
+      };
+    });
+
+  const scheduleEvents = schedRows.filter(function (s) {
+    const d = toYmd(s.Schedule_Date);
+    if (!d || d < startDate || d > endDate) return false;
+    if (p.employeeId && String(s.Employee_ID) !== String(p.employeeId)) return false;
+    if (p.propertyId && String(s.Property_ID) !== String(p.propertyId)) return false;
+    return true;
+  }).map(function (s) {
+    const pm = propMetaById[String(s.Property_ID)] || {};
+    return {
+      Schedule_ID: String(s.Schedule_ID),
+      Schedule_Date: toYmd(s.Schedule_Date),
+      Start_Time: toHm(s.Start_Time),
+      End_Time: toHm(s.End_Time),
+      All_Day: toBool(s.All_Day, false),
+      Employee_ID: String(s.Employee_ID || ''),
+      Employee_Name: String(s.Employee_Name || ''),
+      Property_ID: String(s.Property_ID || ''),
+      Property_Name: String(s.Property_Name || ''),
+      Property_Address: pm.Address || '',
+      Gate_Lock_Notes: pm.Gate_Lock_Notes || '',
+      WO_ID: String(s.WO_ID || ''),
+      Task_Name: String(s.Task_Name || ''),
+      Title: String(s.Title || ''),
+      Notes: String(s.Notes || ''),
+      Status: String(s.Status || 'Scheduled'),
+      Created_By: String(s.Created_By || '')
+    };
+  }).sort(function (a, b) {
+    if (a.Schedule_Date !== b.Schedule_Date) return a.Schedule_Date.localeCompare(b.Schedule_Date);
+    if (a.All_Day !== b.All_Day) return a.All_Day ? -1 : 1;
+    return String(a.Start_Time || '99:99').localeCompare(String(b.Start_Time || '99:99'));
+  });
+
+  const workOrders = woRows.filter(function (w) {
+    if (String(w.Status) === 'Cancelled') return false;
+    const due = toYmd(w.Due_Date) || (['Completed', 'Billed'].indexOf(w.Status) === -1 ? toYmd(w.Created_At) : '');
+    if (!due || due < startDate || due > endDate) return false;
+    if (p.employeeId && String(w.Assigned_Employee_ID) !== String(p.employeeId)) return false;
+    if (p.propertyId && String(w.Property_ID) !== String(p.propertyId)) return false;
+    return true;
+  }).map(function (w) {
+    const pm = propMetaById[String(w.Property_ID)] || {};
+    const copy = {
+      WO_ID: String(w.WO_ID),
+      Calendar_Date: toYmd(w.Due_Date) || toYmd(w.Created_At),
+      Due_Date: toYmd(w.Due_Date),
+      Property_ID: String(w.Property_ID || ''),
+      Property_Name: String(w.Property_Name || ''),
+      Property_Address: pm.Address || '',
+      Gate_Lock_Notes: pm.Gate_Lock_Notes || '',
+      Unit_Room: String(w.Unit_Room || ''),
+      Urgency: String(w.Urgency || 'Normal'),
+      Task_Category: String(w.Task_Category || 'General Maintenance'),
+      Title: String(w.Title || ''),
+      Description: String(w.Description || ''),
+      Permission_To_Enter: String(w.Permission_To_Enter || ''),
+      Assigned_Employee_ID: String(w.Assigned_Employee_ID || ''),
+      Assigned_To_Name: String(w.Assigned_To_Name || ''),
+      Status: String(w.Status || 'New'),
+      Photo_URLs: String(w.Photo_URLs || '')
+    };
+    if (admin) {
+      copy.NTE_Limit = w.NTE_Limit !== undefined ? w.NTE_Limit : '';
+    }
+    return copy;
+  });
+
+  // Strictly non-financial coordination fields for Work Logs (never expose pay rates or billing rates)
+  const workLogs = logRows.filter(function (l) {
+    const d = toYmd(l.Work_Date);
+    if (!d || d < startDate || d > endDate) return false;
+    if (p.employeeId && String(l.Employee_ID) !== String(p.employeeId)) return false;
+    if (p.propertyId && String(l.Property_ID) !== String(p.propertyId)) return false;
+    return true;
+  }).map(function (l) {
+    return {
+      Log_ID: String(l.Log_ID),
+      WO_ID: String(l.WO_ID || ''),
+      Work_Date: toYmd(l.Work_Date),
+      Employee_ID: String(l.Employee_ID || ''),
+      Employee_Name: String(l.Employee_Name || ''),
+      Property_ID: String(l.Property_ID || ''),
+      Property_Name: String(l.Property_Name || ''),
+      Task_Name: String(l.Task_Name || ''),
+      Start_Time: toHm(l.Start_Time),
+      End_Time: toHm(l.End_Time),
+      Hours: toNum(l.Hours, 0),
+      Work_Type: String(l.Work_Type || 'Time'),
+      Notes: String(l.Notes || '')
+    };
+  }).sort(function (a, b) {
+    if (a.Work_Date !== b.Work_Date) return a.Work_Date.localeCompare(b.Work_Date);
+    return String(a.Start_Time || '99:99').localeCompare(String(b.Start_Time || '99:99'));
+  });
+
+  return {
+    startDate: startDate,
+    endDate: endDate,
+    teamMembers: teamMembers,
+    scheduleEvents: scheduleEvents,
+    workOrders: workOrders,
+    workLogs: workLogs
+  };
+}
+
+function saveScheduleEvent(token, payload) {
+  const user = requireAuth(token);
+  if (!payload) throw new Error('Schedule payload required.');
+  const admin = isAdminRole(user.role);
+
+  const scheduleDate = toYmd(payload.scheduleDate);
+  if (!scheduleDate) throw new Error('Schedule date is required.');
+  const allDay = toBool(payload.allDay, false);
+  const startTime = allDay ? '' : toHm(payload.startTime);
+  const endTime = allDay ? '' : toHm(payload.endTime);
+  if (!allDay && startTime && endTime && endTime < startTime) {
+    throw new Error('End time must be after start time.');
+  }
+
+  return withScriptLock(function () {
+    const targetEmpId = admin
+      ? (String(payload.employeeId || '').trim() || user.employeeId)
+      : user.employeeId;
+    const emp = findEmployeeById(targetEmpId);
+    if (!emp) throw new Error('Valid active team member is required.');
+
+    const isOfficeWork =
+      Boolean(payload.isOfficeWork) ||
+      String(payload.propertyId || '').trim().toUpperCase() === 'OFFICE' ||
+      String(payload.propertyName || '').trim().toLowerCase() === 'office / admin';
+
+    let prop = null;
+    if (isOfficeWork) {
+      prop = { Property_ID: 'OFFICE', Property_Name: 'Office / Admin' };
+    } else {
+      prop = findPropertyRecord(payload.propertyId, payload.propertyName);
+      if (!prop) throw new Error('Valid Property (or Office / Admin) is required.');
+    }
+
+    const validStatuses = ['Scheduled', 'In Progress', 'Completed', 'Cancelled'];
+    const status = validStatuses.indexOf(payload.status) !== -1 ? payload.status : 'Scheduled';
+    const taskName = String(payload.taskName || 'General Maintenance').trim();
+    const title = String(payload.title || taskName || 'Scheduled Job').trim();
+    const woId = String(payload.woId || '').trim();
+    const now = nowIso();
+
+    const patch = {
+      Schedule_Date: scheduleDate,
+      Start_Time: startTime,
+      End_Time: endTime,
+      All_Day: allDay ? 'TRUE' : 'FALSE',
+      Employee_ID: emp.Employee_ID,
+      Employee_Name: emp.Name,
+      Property_ID: prop.Property_ID,
+      Property_Name: prop.Property_Name,
+      WO_ID: woId,
+      Task_Name: taskName,
+      Title: title,
+      Notes: String(payload.notes || ''),
+      Status: status,
+      Updated_At: now
+    };
+
+    let saved = null;
+    let isNew = false;
+    if (payload.scheduleId) {
+      const existing = getTableData('fact_Schedule').rows.find(function (r) {
+        return String(r.Schedule_ID) === String(payload.scheduleId);
+      });
+      if (!existing) throw new Error('Schedule entry not found: ' + payload.scheduleId);
+      if (!admin && String(existing.Employee_ID) !== user.employeeId) {
+        throw new Error('FORBIDDEN: You can only edit your own schedule entries.');
+      }
+      saved = updateRowById('fact_Schedule', 'Schedule_ID', payload.scheduleId, patch);
+    } else {
+      isNew = true;
+      saved = Object.assign({
+        Schedule_ID: newId('SCH'),
+        Created_By: user.email || user.phone || user.name,
+        Created_At: now
+      }, patch);
+      appendRecords('fact_Schedule', [saved]);
+    }
+
+    if (admin && payload.notifyAssignee && emp.Email && status !== 'Cancelled') {
+      try {
+        const settings = getSettingsMap();
+        const timeStr = allDay ? 'All Day' : ((startTime || 'TBD') + (endTime ? ' – ' + endTime : ''));
+        MailApp.sendEmail({
+          to: emp.Email,
+          subject: 'Schedule Update: ' + saved.Property_Name + ' on ' + saved.Schedule_Date,
+          body:
+            'Hi ' + emp.Name + ',\n\nYou are scheduled for ' + saved.Title +
+            ' at ' + saved.Property_Name + ' on ' + saved.Schedule_Date + ' (' + timeStr + ').' +
+            (woId ? '\nWork Order: ' + woId : '') +
+            (saved.Notes ? '\nNotes: ' + saved.Notes : ''),
+          htmlBody:
+            '<div style="font-family:Arial,sans-serif;max-width:540px;padding:18px;border:1px solid #e2e8f0;border-radius:10px">' +
+            '<h3 style="margin-top:0;color:#1e3a8a">Team Schedule Assignment</h3>' +
+            '<p><strong>When:</strong> ' + escapeHtml(saved.Schedule_Date + ' • ' + timeStr) + '</p>' +
+            '<p><strong>Location:</strong> ' + escapeHtml(saved.Property_Name) + '</p>' +
+            '<p><strong>Scope:</strong> ' + escapeHtml(saved.Title) + (woId ? ' (' + escapeHtml(woId) + ')' : '') + '</p>' +
+            (saved.Notes ? '<div style="background:#f8fafc;padding:10px;border-radius:8px">' + escapeHtml(saved.Notes) + '</div>' : '') +
+            '<p style="color:#64748b;font-size:12px">' + escapeHtml(settings.COMPANY_NAME) + '</p></div>'
+        });
+      } catch (err) {
+        // Non-fatal
+      }
+    }
+
+    addAuditLog(
+      user.email || user.phone || user.name,
+      isNew ? 'CREATE_SCHEDULE' : 'UPDATE_SCHEDULE',
+      'Schedule',
+      saved.Schedule_ID,
+      saved.Employee_Name + ' @ ' + saved.Property_Name + ' on ' + saved.Schedule_Date
+    );
+    return sanitizeForWire(saved);
+  });
+}
+
+function deleteScheduleEvent(token, scheduleId) {
+  const user = requireAuth(token);
+  if (!scheduleId) throw new Error('scheduleId is required.');
+  return withScriptLock(function () {
+    const existing = getTableData('fact_Schedule').rows.find(function (r) {
+      return String(r.Schedule_ID) === String(scheduleId);
+    });
+    if (!existing) throw new Error('Schedule entry not found.');
+    if (!isAdminRole(user.role) && String(existing.Employee_ID) !== user.employeeId) {
+      throw new Error('FORBIDDEN: You can only delete your own schedule entries.');
+    }
+    const deleted = deleteRowsWhere('fact_Schedule', function (r) {
+      return String(r.Schedule_ID) === String(scheduleId);
+    });
+    addAuditLog(user.email || user.phone || user.name, 'DELETE_SCHEDULE', 'Schedule', scheduleId, existing.Property_Name);
+    return { ok: deleted > 0, scheduleId: scheduleId };
   });
 }
 

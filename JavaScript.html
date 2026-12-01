@@ -23,18 +23,24 @@
     billingData: null,
     rentData: null,
     payrollData: null,
+    calendarData: null,
+    calendarMode: 'week',
+    calendarAnchorDate: '',
+    calendarLayers: { schedule: true, wo: true, logs: true },
     workOrdersLoaded: false,
     weLoaded: false,
     _woCacheKey: '',
     _weCacheKey: '',
     _rentCacheKey: '',
     _payrollCacheKey: '',
+    _calendarCacheKey: '',
     _overviewFreshAt: 0,
     _woFreshAt: 0,
     _weFreshAt: 0,
     _billingFreshAt: 0,
     _rentFreshAt: 0,
     _payrollFreshAt: 0,
+    _calendarFreshAt: 0,
     _prefetchTimer: null,
     trendChart: null,
     tenantPhotos: [],
@@ -52,7 +58,10 @@
       task: {},
       emp: {},
       rate: {},
-      worker: {}
+      worker: {},
+      sched: {},
+      calWo: {},
+      calLog: {}
     }
   };
 
@@ -253,12 +262,17 @@
     STATE.billingData = null;
     STATE.rentData = null;
     STATE.payrollData = null;
+    STATE.calendarData = null;
     STATE.workOrdersLoaded = false;
     STATE.weLoaded = false;
     STATE._woCacheKey = '';
     STATE._weCacheKey = '';
     STATE._rentCacheKey = '';
     STATE._payrollCacheKey = '';
+    STATE._calendarCacheKey = '';
+    STATE.byId.sched = {};
+    STATE.byId.calWo = {};
+    STATE.byId.calLog = {};
     invalidateClientDataCache();
   }
 
@@ -269,6 +283,7 @@
     STATE._billingFreshAt = 0;
     STATE._rentFreshAt = 0;
     STATE._payrollFreshAt = 0;
+    STATE._calendarFreshAt = 0;
   }
 
   function onDataMutated() {
@@ -298,17 +313,30 @@
     const rentCycleLabel = rentLabelEl ? rentLabelEl.value : '26-27';
     const payrollStartDate = prStartEl ? prStartEl.value : '';
     const payrollEndDate = prEndEl ? prEndEl.value : '';
+    const baseToday = todayYmd();
+    const calStart = addDaysLocal(baseToday, -14);
+    const calEnd = addDaysLocal(baseToday, 35);
 
     try {
       const bundle = await apiCall('prefetchWorkspaceBundle', tok, {
         woStatus: 'Open',
         woUrgency: 'All',
+        calendarStart: calStart,
+        calendarEnd: calEnd,
         rentCycleType: rentCycleType,
         rentCycleLabel: rentCycleLabel,
         payrollStartDate: payrollStartDate,
         payrollEndDate: payrollEndDate
       });
       if (!bundle || !STATE.token || STATE.token !== tok) return;
+
+      if (bundle.calendar && STATE._calendarFreshAt < startedAt) {
+        STATE.calendarData = bundle.calendar;
+        STATE._calendarCacheKey = calStart + '|' + calEnd;
+        STATE._calendarFreshAt = Date.now();
+        indexCalendarEntities(bundle.calendar);
+        if (STATE.activeTab === 'calendar') renderCalendarView();
+      }
 
       if (Array.isArray(bundle.workOrders) && STATE._woFreshAt < startedAt) {
         const curWoStatus = (document.getElementById('wo-filter-status') || {}).value || 'Open';
@@ -495,7 +523,7 @@
     (b.owners || []).forEach(function (o) { STATE.byId.owner[o.Owner_ID] = o; });
     (b.allProperties || b.properties || []).forEach(function (p) { STATE.byId.prop[p.Property_ID] = p; });
     (b.allTasks || b.tasks || []).forEach(function (t) { STATE.byId.task[t.Task_ID] = t; });
-    (b.employees || []).forEach(function (e) { STATE.byId.emp[e.Employee_ID] = e; });
+    (b.employees || b.teamMembers || []).forEach(function (e) { STATE.byId.emp[e.Employee_ID] = e; });
     (b.billingRates || []).forEach(function (r) { STATE.byId.rate[r.Rate_ID] = r; });
   }
 
@@ -591,6 +619,7 @@
     const tabs = isAdmin ? [
       { id: 'dashboard', icon: 'fa-chart-pie', label: 'Dashboard' },
       { id: 'work-orders', icon: 'fa-clipboard-list', label: 'Work Orders' + woBadge },
+      { id: 'calendar', icon: 'fa-calendar-alt', label: 'Schedule' },
       { id: 'time-expenses', icon: 'fa-clock', label: 'Time & Expenses' },
       { id: 'billing', icon: 'fa-file-invoice-dollar', label: 'Billing & Invoices' },
       { id: 'rentals', icon: 'fa-house-user', label: 'Rentals & Leases' },
@@ -598,6 +627,7 @@
       { id: 'settings', icon: 'fa-cog', label: 'Settings' }
     ] : [
       { id: 'work-orders', icon: 'fa-clipboard-list', label: 'My Work Orders' + woBadge },
+      { id: 'calendar', icon: 'fa-calendar-alt', label: 'Team Schedule' },
       { id: 'time-expenses', icon: 'fa-clock', label: 'Log Time / Receipt & History' }
     ];
 
@@ -610,7 +640,7 @@
 
   function switchTab(tabId) {
     STATE.activeTab = tabId;
-    const views = ['dashboard', 'work-orders', 'time-expenses', 'billing', 'rentals', 'payroll', 'settings'];
+    const views = ['dashboard', 'work-orders', 'calendar', 'time-expenses', 'billing', 'rentals', 'payroll', 'settings'];
     views.forEach(function (v) {
       const el = document.getElementById('view-' + v);
       if (el) el.classList.toggle('hidden', v !== tabId);
@@ -623,6 +653,7 @@
 
     if (tabId === 'dashboard') loadAdminDashboard();
     else if (tabId === 'work-orders') loadWorkOrders();
+    else if (tabId === 'calendar') loadCalendarView();
     else if (tabId === 'time-expenses') loadTimeAndExpenses();
     else if (tabId === 'billing') loadBillingView();
     else if (tabId === 'rentals') loadRentalsView();
@@ -803,13 +834,14 @@
         photoHtml + '</div>' +
         '<div class="flex flex-wrap items-center gap-2 shrink-0">' +
         '<button type="button" data-action="log-from-wo" data-id="' + esc(w.WO_ID) + '" class="bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold px-3 py-2 rounded-lg"><i class="fas fa-tools mr-1"></i>Log Time / Receipt</button>' +
+        (isAdmin ? '<button type="button" data-action="schedule-from-wo" data-id="' + esc(w.WO_ID) + '" class="border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-800 text-xs font-semibold px-3 py-2 rounded-lg"><i class="fas fa-calendar-plus mr-1"></i>Schedule</button>' : '') +
         (isAdmin ? '<button type="button" data-action="edit-wo" data-id="' + esc(w.WO_ID) + '" class="border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold px-3 py-2 rounded-lg">Assign / Edit</button>' : '') +
         '</div></div>';
     }).join('');
   }
 
   function openWorkOrderModal(woId) {
-    const w = woId ? (STATE.byId.wo[woId] || {}) : {};
+    const w = woId ? (STATE.byId.wo[woId] || STATE.byId.calWo[woId] || {}) : {};
     document.getElementById('m-wo-heading').textContent = woId ? ('Work Order ' + woId) : 'New Work Order';
     const props = (STATE.boot && STATE.boot.properties) || [];
     const emps = (STATE.boot && STATE.boot.employees) || [];
@@ -876,6 +908,745 @@
       }
     };
     openModal('modal-work-order');
+  }
+
+  // =========================================================================
+  // TEAM SCHEDULE & CALENDAR (WEEK / TEAM DAY / MONTH)
+  // =========================================================================
+
+  const EMP_PALETTE = [
+    { pill: 'bg-blue-100 text-blue-800 border-blue-200', card: 'bg-blue-50/90 border-blue-200 text-blue-950', bar: 'bg-blue-600 text-white', dot: 'bg-blue-600' },
+    { pill: 'bg-emerald-100 text-emerald-800 border-emerald-200', card: 'bg-emerald-50/90 border-emerald-200 text-emerald-950', bar: 'bg-emerald-600 text-white', dot: 'bg-emerald-600' },
+    { pill: 'bg-violet-100 text-violet-800 border-violet-200', card: 'bg-violet-50/90 border-violet-200 text-violet-950', bar: 'bg-violet-600 text-white', dot: 'bg-violet-600' },
+    { pill: 'bg-amber-100 text-amber-800 border-amber-200', card: 'bg-amber-50/90 border-amber-200 text-amber-950', bar: 'bg-amber-600 text-white', dot: 'bg-amber-600' },
+    { pill: 'bg-rose-100 text-rose-800 border-rose-200', card: 'bg-rose-50/90 border-rose-200 text-rose-950', bar: 'bg-rose-600 text-white', dot: 'bg-rose-600' },
+    { pill: 'bg-teal-100 text-teal-800 border-teal-200', card: 'bg-teal-50/90 border-teal-200 text-teal-950', bar: 'bg-teal-600 text-white', dot: 'bg-teal-600' },
+    { pill: 'bg-indigo-100 text-indigo-800 border-indigo-200', card: 'bg-indigo-50/90 border-indigo-200 text-indigo-950', bar: 'bg-indigo-600 text-white', dot: 'bg-indigo-600' },
+    { pill: 'bg-orange-100 text-orange-800 border-orange-200', card: 'bg-orange-50/90 border-orange-200 text-orange-950', bar: 'bg-orange-600 text-white', dot: 'bg-orange-600' }
+  ];
+
+  function parseYmdLocal(ymd) {
+    const parts = String(ymd || todayYmd()).split('-').map(Number);
+    return new Date(parts[0] || 2026, (parts[1] || 1) - 1, parts[2] || 1);
+  }
+
+  function formatYmdLocal(dt) {
+    return dt.getFullYear() + '-' + String(dt.getMonth() + 1).padStart(2, '0') + '-' + String(dt.getDate()).padStart(2, '0');
+  }
+
+  function addDaysLocal(ymd, days) {
+    const dt = parseYmdLocal(ymd);
+    dt.setDate(dt.getDate() + Number(days || 0));
+    return formatYmdLocal(dt);
+  }
+
+  function getMondayOfWeek(ymd) {
+    const dt = parseYmdLocal(ymd);
+    const day = dt.getDay(); // 0=Sun..6=Sat
+    const diff = day === 0 ? -6 : (1 - day);
+    dt.setDate(dt.getDate() + diff);
+    return formatYmdLocal(dt);
+  }
+
+  function formatTime12h(hm) {
+    const m = String(hm || '').match(/^(\d{1,2}):(\d{2})$/);
+    if (!m) return hm || '';
+    let h = parseInt(m[1], 10);
+    const suf = h >= 12 ? 'p' : 'a';
+    h = h % 12 || 12;
+    return h + (m[2] === '00' ? '' : ':' + m[2]) + suf;
+  }
+
+  function formatTimeRangeLabel(startHm, endHm, allDay) {
+    if (allDay) return 'All Day';
+    if (!startHm && !endHm) return 'Unscheduled';
+    if (startHm && endHm) return formatTime12h(startHm) + '–' + formatTime12h(endHm);
+    return formatTime12h(startHm || endHm);
+  }
+
+  function hmToMinutes(hm) {
+    const m = String(hm || '').match(/^(\d{1,2}):(\d{2})$/);
+    if (!m) return null;
+    return parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
+  }
+
+  function getTeamRosterForCalendar() {
+    if (STATE.calendarData && Array.isArray(STATE.calendarData.teamMembers) && STATE.calendarData.teamMembers.length > 0) {
+      return STATE.calendarData.teamMembers;
+    }
+    const b = STATE.boot || {};
+    return b.teamMembers || b.employees || [];
+  }
+
+  function getEmployeeColor(empId) {
+    if (!empId || empId === 'UNASSIGNED') {
+      return { pill: 'bg-slate-100 text-slate-700 border-slate-300', card: 'bg-slate-50 border-slate-300 text-slate-800', bar: 'bg-slate-500 text-white', dot: 'bg-slate-400' };
+    }
+    const roster = getTeamRosterForCalendar();
+    let idx = roster.findIndex(function (e) { return String(e.Employee_ID) === String(empId); });
+    if (idx === -1) {
+      let sum = 0;
+      const s = String(empId);
+      for (let i = 0; i < s.length; i++) sum += s.charCodeAt(i);
+      idx = sum;
+    }
+    return EMP_PALETTE[idx % EMP_PALETTE.length];
+  }
+
+  function getCalendarVisibleWindow(mode, anchorYmd) {
+    const anchor = anchorYmd || todayYmd();
+    if (mode === 'day') {
+      const dt = parseYmdLocal(anchor);
+      const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+      return {
+        startDate: anchor,
+        endDate: anchor,
+        label: dayNames[dt.getDay()] + ', ' + MONTH_NAMES_SHORT[dt.getMonth()] + ' ' + dt.getDate() + ', ' + dt.getFullYear()
+      };
+    }
+    if (mode === 'month') {
+      const dt = parseYmdLocal(anchor);
+      const firstOfMonth = new Date(dt.getFullYear(), dt.getMonth(), 1);
+      const lastOfMonth = new Date(dt.getFullYear(), dt.getMonth() + 1, 0);
+      const gridStart = getMondayOfWeek(formatYmdLocal(firstOfMonth));
+      let gridEnd = getMondayOfWeek(formatYmdLocal(lastOfMonth));
+      gridEnd = addDaysLocal(gridEnd, 6);
+      return {
+        startDate: gridStart,
+        endDate: gridEnd,
+        monthPrefix: anchor.slice(0, 7),
+        label: dt.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })
+      };
+    }
+    // Default: week (Mon - Sun)
+    const start = getMondayOfWeek(anchor);
+    const end = addDaysLocal(start, 6);
+    const sDt = parseYmdLocal(start);
+    const eDt = parseYmdLocal(end);
+    return {
+      startDate: start,
+      endDate: end,
+      label: MONTH_NAMES_SHORT[sDt.getMonth()] + ' ' + sDt.getDate() + ' – ' + MONTH_NAMES_SHORT[eDt.getMonth()] + ' ' + eDt.getDate() + ', ' + eDt.getFullYear()
+    };
+  }
+
+  function indexCalendarEntities(data) {
+    STATE.byId.sched = {};
+    STATE.byId.calWo = {};
+    STATE.byId.calLog = {};
+    if (!data) return;
+    (data.scheduleEvents || []).forEach(function (s) { STATE.byId.sched[s.Schedule_ID] = s; });
+    (data.workOrders || []).forEach(function (w) { STATE.byId.calWo[w.WO_ID] = w; });
+    (data.workLogs || []).forEach(function (l) { STATE.byId.calLog[l.Log_ID] = l; });
+  }
+
+  function populateCalendarFilterOptions() {
+    const empSel = document.getElementById('cal-filter-emp');
+    if (empSel) {
+      const prev = empSel.value;
+      const roster = getTeamRosterForCalendar();
+      empSel.innerHTML =
+        '<option value="">All Team Members</option>' +
+        '<option value="__ME__">My Schedule Only</option>' +
+        roster.map(function (e) {
+          return '<option value="' + esc(e.Employee_ID) + '">' + esc(e.Name) + '</option>';
+        }).join('');
+      if (prev) empSel.value = prev;
+    }
+    const propSel = document.getElementById('cal-filter-prop');
+    if (propSel) {
+      const prevP = propSel.value;
+      const props = (STATE.boot && STATE.boot.properties) || [];
+      propSel.innerHTML =
+        '<option value="">All Properties &amp; Office</option>' +
+        '<option value="OFFICE">Office / Admin (No House)</option>' +
+        props.map(function (p) {
+          return '<option value="' + esc(p.Property_ID) + '">' + esc(p.Property_Name) + '</option>';
+        }).join('');
+      if (prevP) propSel.value = prevP;
+    }
+  }
+
+  async function loadCalendarView(opts) {
+    if (!STATE.calendarAnchorDate) STATE.calendarAnchorDate = todayYmd();
+    populateCalendarFilterOptions();
+
+    const mode = STATE.calendarMode || 'week';
+    const win = getCalendarVisibleWindow(mode, STATE.calendarAnchorDate);
+    const force = Boolean(opts && opts.force === true);
+    const d = STATE.calendarData;
+    const isCovered = Boolean(d && d.startDate && d.endDate && d.startDate <= win.startDate && d.endDate >= win.endDate);
+
+    if (isCovered) {
+      renderCalendarView();
+      if (!force && (Date.now() - STATE._calendarFreshAt < FRESH_WINDOW_MS)) return;
+    }
+
+    const fetchStart = addDaysLocal(win.startDate, -14);
+    const fetchEnd = addDaysLocal(win.endDate, 14);
+    try {
+      const data = await apiCall('getTeamCalendar', STATE.token, {
+        startDate: fetchStart,
+        endDate: fetchEnd
+      });
+      STATE.calendarData = data;
+      STATE._calendarCacheKey = fetchStart + '|' + fetchEnd;
+      STATE._calendarFreshAt = Date.now();
+      indexCalendarEntities(data);
+      populateCalendarFilterOptions();
+      if (STATE.activeTab === 'calendar') renderCalendarView();
+    } catch (err) {
+      if (!isCovered) showToast('Failed to load schedule: ' + err.message, 'error');
+    }
+  }
+
+  function buildNormalizedCalendarItems() {
+    const data = STATE.calendarData || { scheduleEvents: [], workOrders: [], workLogs: [] };
+    const empFilterRaw = (document.getElementById('cal-filter-emp') || {}).value || '';
+    const empFilter = empFilterRaw === '__ME__' ? (STATE.user ? STATE.user.employeeId : '') : empFilterRaw;
+    const propFilter = (document.getElementById('cal-filter-prop') || {}).value || '';
+
+    const showSched = (document.getElementById('cal-layer-schedule') || { checked: true }).checked;
+    const showWo = (document.getElementById('cal-layer-wo') || { checked: true }).checked;
+    const showLogs = (document.getElementById('cal-layer-logs') || { checked: true }).checked;
+
+    const items = [];
+
+    if (showSched) {
+      (data.scheduleEvents || []).forEach(function (s) {
+        if (s.Status === 'Cancelled') return;
+        if (empFilter && String(s.Employee_ID) !== String(empFilter)) return;
+        if (propFilter && String(s.Property_ID) !== String(propFilter)) return;
+        items.push({
+          kind: 'sched',
+          id: s.Schedule_ID,
+          date: s.Schedule_Date,
+          startTime: s.All_Day ? '' : (s.Start_Time || ''),
+          endTime: s.All_Day ? '' : (s.End_Time || ''),
+          allDay: Boolean(s.All_Day),
+          employeeId: s.Employee_ID || '',
+          employeeName: s.Employee_Name || 'Team',
+          propertyId: s.Property_ID || '',
+          propertyName: s.Property_Name || '',
+          title: s.Title || s.Task_Name || 'Scheduled Job',
+          taskName: s.Task_Name || '',
+          status: s.Status || 'Scheduled',
+          woId: s.WO_ID || '',
+          notes: s.Notes || '',
+          sortRank: s.All_Day ? '00:00' : (s.Start_Time || '08:00')
+        });
+      });
+    }
+
+    if (showWo) {
+      (data.workOrders || []).forEach(function (w) {
+        const empId = w.Assigned_Employee_ID || 'UNASSIGNED';
+        if (empFilter && String(empId) !== String(empFilter)) return;
+        if (propFilter && String(w.Property_ID) !== String(propFilter)) return;
+        items.push({
+          kind: 'wo',
+          id: w.WO_ID,
+          date: w.Calendar_Date || w.Due_Date,
+          startTime: '',
+          endTime: '',
+          allDay: true,
+          employeeId: empId,
+          employeeName: w.Assigned_To_Name || 'Unassigned',
+          propertyId: w.Property_ID || '',
+          propertyName: w.Property_Name || '',
+          title: (w.Urgency === 'Emergency' ? '[EMERG] ' : '') + (w.Task_Category || 'Work Order'),
+          taskName: w.Task_Category || '',
+          status: w.Status || 'New',
+          urgency: w.Urgency || 'Normal',
+          woId: w.WO_ID,
+          notes: w.Description || '',
+          sortRank: '00:10'
+        });
+      });
+    }
+
+    if (showLogs) {
+      (data.workLogs || []).forEach(function (l) {
+        if (empFilter && String(l.Employee_ID) !== String(empFilter)) return;
+        if (propFilter && String(l.Property_ID) !== String(propFilter)) return;
+        items.push({
+          kind: 'log',
+          id: l.Log_ID,
+          date: l.Work_Date,
+          startTime: l.Start_Time || '',
+          endTime: l.End_Time || '',
+          allDay: !l.Start_Time && !l.End_Time,
+          employeeId: l.Employee_ID || '',
+          employeeName: l.Employee_Name || 'Worker',
+          propertyId: l.Property_ID || '',
+          propertyName: l.Property_Name || '',
+          title: (l.Task_Name || 'Work') + (l.Hours ? ' (' + l.Hours + 'h)' : ''),
+          taskName: l.Task_Name || '',
+          status: 'Logged',
+          woId: l.WO_ID || '',
+          notes: l.Notes || '',
+          sortRank: l.Start_Time || '23:50'
+        });
+      });
+    }
+
+    items.sort(function (a, b) {
+      if (a.date !== b.date) return String(a.date).localeCompare(String(b.date));
+      return String(a.sortRank).localeCompare(String(b.sortRank));
+    });
+    return items;
+  }
+
+  function renderCalendarView() {
+    if (!STATE.calendarAnchorDate) STATE.calendarAnchorDate = todayYmd();
+    const mode = STATE.calendarMode || 'week';
+    const win = getCalendarVisibleWindow(mode, STATE.calendarAnchorDate);
+
+    const lbl = document.getElementById('cal-range-label');
+    if (lbl) lbl.textContent = win.label;
+
+    document.querySelectorAll('#cal-mode-tabs button').forEach(function (btn) {
+      const active = btn.getAttribute('data-mode') === mode;
+      btn.className = 'px-3 py-1.5 rounded-md ' + (active ? 'bg-white shadow-sm text-slate-900' : 'text-slate-600');
+    });
+
+    const legendEl = document.getElementById('cal-team-legend');
+    if (legendEl) {
+      const roster = getTeamRosterForCalendar();
+      legendEl.innerHTML = roster.map(function (e) {
+        const col = getEmployeeColor(e.Employee_ID);
+        return '<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border ' + col.pill + '">' +
+          '<span class="w-1.5 h-1.5 rounded-full ' + col.dot + '"></span>' + esc(e.Name) + '</span>';
+      }).join('');
+    }
+
+    const items = buildNormalizedCalendarItems();
+    const container = document.getElementById('cal-grid-container');
+    if (!container) return;
+
+    if (mode === 'day') {
+      container.innerHTML = renderCalendarDayTeamView(items, STATE.calendarAnchorDate);
+    } else if (mode === 'month') {
+      container.innerHTML = renderCalendarMonthView(items, win);
+    } else {
+      container.innerHTML = renderCalendarWeekView(items, win);
+    }
+  }
+
+  function renderCalendarCardHtml(it) {
+    const col = getEmployeeColor(it.employeeId);
+    const isWo = it.kind === 'wo';
+    const isLog = it.kind === 'log';
+    const timeBadge = isWo
+      ? ('WO Due' + (it.urgency === 'Emergency' ? ' • EMERG' : ''))
+      : isLog
+        ? ((it.startTime ? formatTimeRangeLabel(it.startTime, it.endTime, false) : 'Logged'))
+        : formatTimeRangeLabel(it.startTime, it.endTime, it.allDay);
+
+    const kindBadgeCls = isWo
+      ? (it.urgency === 'Emergency' ? 'bg-red-600 text-white' : 'bg-amber-100 text-amber-800')
+      : isLog
+        ? 'bg-emerald-100 text-emerald-800'
+        : 'bg-white/80 text-slate-700 border border-slate-200';
+
+    return '<button type="button" data-action="cal-open-item" data-kind="' + esc(it.kind) + '" data-id="' + esc(it.id) + '" ' +
+      'class="cal-event-chip w-full text-left rounded-lg border p-2 space-y-1 ' + col.card + (isLog ? ' opacity-90' : '') + '">' +
+      '<div class="flex items-center justify-between gap-1 text-[10px] font-bold">' +
+      '<span class="truncate">' + esc(timeBadge) + '</span>' +
+      '<span class="px-1.5 py-0.5 rounded ' + kindBadgeCls + ' shrink-0">' + esc(isWo ? it.status : (isLog ? 'Log' : it.status)) + '</span></div>' +
+      '<div class="text-xs font-bold truncate">' + esc(it.propertyName || 'Office / Admin') + '</div>' +
+      '<div class="text-[11px] truncate opacity-90">' + esc(it.title) + '</div>' +
+      '<div class="flex items-center gap-1 text-[10px] font-semibold opacity-80 truncate">' +
+      '<span class="w-1.5 h-1.5 rounded-full shrink-0 ' + col.dot + '"></span>' +
+      '<span class="truncate">' + esc(it.employeeName) + '</span></div></button>';
+  }
+
+  function renderCalendarWeekView(items, win) {
+    const today = todayYmd();
+    const byDate = {};
+    items.forEach(function (it) {
+      if (!byDate[it.date]) byDate[it.date] = [];
+      byDate[it.date].push(it);
+    });
+
+    const dayNames = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    const cols = [];
+    for (let i = 0; i < 7; i++) {
+      const ymd = addDaysLocal(win.startDate, i);
+      const dt = parseYmdLocal(ymd);
+      const isToday = ymd === today;
+      const dayItems = byDate[ymd] || [];
+      cols.push(
+        '<div class="bpm-card cal-day-col p-2.5 flex flex-col gap-2 ' + (isToday ? 'ring-2 ring-blue-600 bg-blue-50/30' : '') + '">' +
+        '<div class="flex items-center justify-between border-b border-slate-100 pb-1.5">' +
+        '<button type="button" data-action="cal-jump-day" data-date="' + esc(ymd) + '" class="text-left hover:text-blue-700">' +
+        '<span class="text-[11px] font-semibold text-slate-500 uppercase">' + dayNames[i] + '</span> ' +
+        '<span class="text-sm font-extrabold ' + (isToday ? 'text-blue-700' : 'text-slate-900') + '">' + MONTH_NAMES_SHORT[dt.getMonth()] + ' ' + dt.getDate() + '</span></button>' +
+        '<button type="button" data-action="open-schedule-modal" data-date="' + esc(ymd) + '" title="Add scheduled job on ' + esc(ymd) + '" class="w-6 h-6 rounded-md hover:bg-slate-100 text-slate-400 hover:text-blue-700 flex items-center justify-center text-xs"><i class="fas fa-plus"></i></button></div>' +
+        '<div class="space-y-1.5 flex-1">' +
+        (dayItems.length > 0
+          ? dayItems.map(renderCalendarCardHtml).join('')
+          : '<p class="text-[11px] text-slate-300 text-center py-6">Open</p>') +
+        '</div></div>'
+      );
+    }
+    return '<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-2.5">' + cols.join('') + '</div>';
+  }
+
+  function renderCalendarDayTeamView(items, dayYmd) {
+    const dayItems = items.filter(function (it) { return it.date === dayYmd; });
+    const empFilterRaw = (document.getElementById('cal-filter-emp') || {}).value || '';
+    const empFilter = empFilterRaw === '__ME__' ? (STATE.user ? STATE.user.employeeId : '') : empFilterRaw;
+
+    let rows = getTeamRosterForCalendar().slice();
+    if (empFilter) {
+      rows = rows.filter(function (e) { return String(e.Employee_ID) === String(empFilter); });
+    }
+    const hasUnassigned = dayItems.some(function (it) { return !it.employeeId || it.employeeId === 'UNASSIGNED'; });
+    if (hasUnassigned && !empFilter) {
+      rows.push({ Employee_ID: 'UNASSIGNED', Name: 'Unassigned', Role: 'Dispatch' });
+    }
+
+    const HOURS_START = 7 * 60; // 7:00 AM
+    const HOURS_END = 18 * 60;  // 6:00 PM
+    const SPAN_MINS = HOURS_END - HOURS_START;
+    const hourLabels = ['7a', '8a', '9a', '10a', '11a', '12p', '1p', '2p', '3p', '4p', '5p'];
+
+    const headerHours = '<div class="hidden md:grid grid-cols-11 text-[10px] font-semibold text-slate-400 border-b border-slate-200 pb-1">' +
+      hourLabels.map(function (h) { return '<div class="pl-1">' + h + '</div>'; }).join('') + '</div>';
+
+    const rowHtml = rows.map(function (emp) {
+      const col = getEmployeeColor(emp.Employee_ID);
+      const myItems = dayItems.filter(function (it) {
+        return String(it.employeeId || 'UNASSIGNED') === String(emp.Employee_ID);
+      });
+      const timed = [];
+      const untimed = [];
+      myItems.forEach(function (it) {
+        const sMin = it.allDay ? null : hmToMinutes(it.startTime);
+        if (sMin !== null && sMin < HOURS_END) timed.push(it);
+        else untimed.push(it);
+      });
+
+      const trackBlocks = timed.map(function (it) {
+        const sMin = Math.max(HOURS_START, hmToMinutes(it.startTime));
+        const eMinRaw = hmToMinutes(it.endTime);
+        const eMin = eMinRaw && eMinRaw > sMin ? Math.min(HOURS_END, eMinRaw) : Math.min(HOURS_END, sMin + 60);
+        const leftPct = ((sMin - HOURS_START) / SPAN_MINS) * 100;
+        const widthPct = Math.max(10, ((eMin - sMin) / SPAN_MINS) * 100);
+        return '<button type="button" data-action="cal-open-item" data-kind="' + esc(it.kind) + '" data-id="' + esc(it.id) + '" ' +
+          'style="left:' + leftPct.toFixed(2) + '%;width:' + widthPct.toFixed(2) + '%" ' +
+          'class="absolute top-1.5 bottom-1.5 rounded-lg px-2 py-1 text-left text-[11px] shadow-sm overflow-hidden border border-white/40 ' + col.bar + '">' +
+          '<div class="font-bold truncate">' + esc(it.propertyName || 'Office / Admin') + '</div>' +
+          '<div class="text-[10px] opacity-90 truncate">' + esc(formatTimeRangeLabel(it.startTime, it.endTime, false) + ' • ' + it.title) + '</div></button>';
+      }).join('');
+
+      const untimedHtml = untimed.length > 0
+        ? '<div class="flex flex-wrap gap-1.5 mb-2">' + untimed.map(function (it) {
+            return '<button type="button" data-action="cal-open-item" data-kind="' + esc(it.kind) + '" data-id="' + esc(it.id) + '" class="px-2 py-1 rounded-md border text-[11px] font-semibold ' + col.card + '">' +
+              esc((it.kind === 'wo' ? '[WO] ' : '') + (it.propertyName || 'Office') + ' — ' + it.title) + '</button>';
+          }).join('') + '</div>'
+        : '';
+
+      const mobileCards = myItems.map(renderCalendarCardHtml).join('');
+
+      return '<div class="bpm-card p-3 space-y-2">' +
+        '<div class="flex flex-wrap items-center justify-between gap-2">' +
+        '<div class="flex items-center gap-2">' +
+        '<span class="w-2.5 h-2.5 rounded-full ' + col.dot + '"></span>' +
+        '<span class="text-sm font-bold text-slate-900">' + esc(emp.Name) + '</span>' +
+        '<span class="text-[11px] text-slate-400">' + esc(emp.Role || '') + '</span></div>' +
+        (emp.Employee_ID !== 'UNASSIGNED'
+          ? '<button type="button" data-action="open-schedule-modal" data-date="' + esc(dayYmd) + '" data-emp="' + esc(emp.Employee_ID) + '" class="text-[11px] font-semibold text-blue-700 hover:underline">+ Assign Slot</button>'
+          : '') +
+        '</div>' +
+        untimedHtml +
+        '<div class="hidden md:block relative h-14 rounded-lg border border-slate-200 bg-slate-50/70 cal-timeline-track">' +
+        (trackBlocks || '<div class="h-full flex items-center justify-center text-[11px] text-slate-300">No timed blocks (7 AM – 6 PM)</div>') +
+        '</div>' +
+        '<div class="md:hidden space-y-1.5">' + (mobileCards || '<p class="text-[11px] text-slate-300">Open all day</p>') + '</div></div>';
+    }).join('');
+
+    return '<div class="space-y-3">' + headerHours + (rowHtml || '<div class="bpm-card p-8 text-center text-xs text-slate-400">No team members match the filter.</div>') + '</div>';
+  }
+
+  function renderCalendarMonthView(items, win) {
+    const today = todayYmd();
+    const byDate = {};
+    items.forEach(function (it) {
+      if (!byDate[it.date]) byDate[it.date] = [];
+      byDate[it.date].push(it);
+    });
+
+    const headers = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map(function (d) {
+      return '<div class="p-2 text-center text-[11px] font-bold uppercase text-slate-500 bg-slate-50 border-b border-slate-200">' + d + '</div>';
+    }).join('');
+
+    const cells = [];
+    let cur = win.startDate;
+    let guard = 0;
+    while (cur <= win.endDate && guard++ < 42) {
+      const dt = parseYmdLocal(cur);
+      const inMonth = cur.slice(0, 7) === win.monthPrefix;
+      const isToday = cur === today;
+      const dayItems = byDate[cur] || [];
+      const chips = dayItems.slice(0, 4).map(function (it) {
+        const col = getEmployeeColor(it.employeeId);
+        const prefix = it.kind === 'wo' ? '[WO] ' : (it.startTime ? formatTime12h(it.startTime) + ' ' : '');
+        return '<button type="button" data-action="cal-open-item" data-kind="' + esc(it.kind) + '" data-id="' + esc(it.id) + '" ' +
+          'class="w-full text-left truncate px-1.5 py-0.5 rounded text-[10px] font-semibold border ' + col.card + '">' +
+          esc(prefix + (it.propertyName || 'Office') + ' (' + (it.employeeName || '').split(' ')[0] + ')') + '</button>';
+      }).join('');
+      const moreHtml = dayItems.length > 4
+        ? '<button type="button" data-action="cal-jump-day" data-date="' + esc(cur) + '" class="text-[10px] font-bold text-blue-700 hover:underline pl-1">+' + (dayItems.length - 4) + ' more</button>'
+        : '';
+
+      cells.push(
+        '<div class="min-h-[104px] border-t border-r border-slate-200 p-1.5 flex flex-col gap-1 ' + (inMonth ? 'bg-white' : 'bg-slate-50/70 opacity-65') + (isToday ? ' ring-2 ring-inset ring-blue-600' : '') + '">' +
+        '<div class="flex items-center justify-between">' +
+        '<button type="button" data-action="cal-jump-day" data-date="' + esc(cur) + '" class="text-xs font-bold px-1.5 py-0.5 rounded hover:bg-blue-50 ' + (isToday ? 'bg-blue-700 text-white' : 'text-slate-700') + '">' + dt.getDate() + '</button>' +
+        '<button type="button" data-action="open-schedule-modal" data-date="' + esc(cur) + '" class="text-slate-300 hover:text-blue-700 text-[11px] px-1"><i class="fas fa-plus"></i></button></div>' +
+        '<div class="space-y-1">' + chips + moreHtml + '</div></div>'
+      );
+      cur = addDaysLocal(cur, 1);
+    }
+
+    return '<div class="bpm-card overflow-hidden"><div class="grid grid-cols-7 border-l border-slate-200">' + headers + cells.join('') + '</div></div>';
+  }
+
+  function openScheduleModal(scheduleId, preset) {
+    const existing = scheduleId ? (STATE.byId.sched[scheduleId] || {}) : {};
+    const p = preset || {};
+    const isAdmin = STATE.user && (STATE.user.role === 'Owner' || STATE.user.role === 'Admin');
+    if (scheduleId && !isAdmin && String(existing.Employee_ID) !== String(STATE.user.employeeId)) {
+      openCalendarItemDetail('sched', scheduleId);
+      return;
+    }
+
+    const b = STATE.boot || {};
+    const roster = getTeamRosterForCalendar();
+    const props = b.properties || [];
+    const tasks = b.tasks || [];
+    const openWos = (STATE.workOrders && STATE.workOrders.length > 0 ? STATE.workOrders : ((STATE.calendarData && STATE.calendarData.workOrders) || []))
+      .filter(function (w) { return ['Completed', 'Billed', 'Cancelled'].indexOf(w.Status) === -1; });
+
+    const defDate = existing.Schedule_Date || p.date || STATE.calendarAnchorDate || todayYmd();
+    const defAllDay = existing.Schedule_ID ? Boolean(existing.All_Day) : Boolean(p.allDay);
+    const defStart = existing.Start_Time || p.startTime || '08:00';
+    const defEnd = existing.End_Time || p.endTime || '10:00';
+    const defEmpId = existing.Employee_ID || p.employeeId || (STATE.user ? STATE.user.employeeId : '');
+    const defPropId = existing.Property_ID || p.propertyId || '';
+    const defWoId = existing.WO_ID || p.woId || '';
+    const defTask = existing.Task_Name || p.taskName || 'General Maintenance';
+    const defTitle = existing.Title || p.title || '';
+    const defStatus = existing.Status || 'Scheduled';
+    const defNotes = existing.Notes || p.notes || '';
+
+    document.getElementById('m-cal-heading').textContent = scheduleId ? ('Edit Schedule ' + scheduleId) : 'Schedule Team Job / Shift';
+
+    const empOpts = roster.map(function (e) {
+      return '<option value="' + esc(e.Employee_ID) + '"' + (String(e.Employee_ID) === String(defEmpId) ? ' selected' : '') + '>' + esc(e.Name + ' (' + e.Role + ')') + '</option>';
+    }).join('');
+    const propOpts =
+      '<option value="">Select Property or Office...</option>' +
+      '<option value="OFFICE"' + (defPropId === 'OFFICE' ? ' selected' : '') + '>Office / Admin (No House)</option>' +
+      props.map(function (pr) {
+        return '<option value="' + esc(pr.Property_ID) + '"' + (String(pr.Property_ID) === String(defPropId) ? ' selected' : '') + '>' + esc(pr.Property_Name) + '</option>';
+      }).join('');
+    const woOpts = '<option value="">— None —</option>' + openWos.map(function (w) {
+      return '<option value="' + esc(w.WO_ID) + '"' + (String(w.WO_ID) === String(defWoId) ? ' selected' : '') + '>' + esc(w.WO_ID + ' — ' + w.Property_Name + ': ' + w.Task_Category) + '</option>';
+    }).join('');
+    const taskOpts = tasks.map(function (t) {
+      return '<option value="' + esc(t.Task_Name) + '"' + (t.Task_Name === defTask ? ' selected' : '') + '>' + esc(t.Task_Name) + '</option>';
+    }).join('');
+
+    const form = document.getElementById('m-cal-form');
+    form.innerHTML =
+      '<div class="grid grid-cols-2 sm:grid-cols-3 gap-3">' +
+      '<div><label class="block font-semibold mb-1">Date *</label><input type="date" name="scheduleDate" required value="' + esc(defDate) + '" class="w-full rounded-lg border border-slate-300 px-2.5 py-2" /></div>' +
+      '<div><label class="block font-semibold mb-1">Start Time</label><input id="cal-m-start" type="time" name="startTime" value="' + esc(defStart) + '" class="w-full rounded-lg border border-slate-300 px-2.5 py-2" /></div>' +
+      '<div><label class="block font-semibold mb-1">End Time</label><input id="cal-m-end" type="time" name="endTime" value="' + esc(defEnd) + '" class="w-full rounded-lg border border-slate-300 px-2.5 py-2" /></div></div>' +
+      '<label class="inline-flex items-center gap-2 font-semibold text-slate-700"><input id="cal-m-allday" type="checkbox" name="allDay" ' + (defAllDay ? 'checked' : '') + ' /> All-Day / Unscheduled Time Window</label>' +
+      '<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">' +
+      '<div><label class="block font-semibold mb-1">Assigned Team Member *</label>' +
+      (isAdmin
+        ? '<select name="employeeId" required class="w-full rounded-lg border border-slate-300 px-2.5 py-2 bg-white">' + empOpts + '</select>'
+        : '<input type="hidden" name="employeeId" value="' + esc(STATE.user.employeeId) + '" /><div class="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 font-semibold text-slate-700">' + esc(STATE.user.name) + '</div>') +
+      '</div>' +
+      '<div><label class="block font-semibold mb-1">Property / Location *</label><select id="cal-m-prop" name="propertyId" required class="w-full rounded-lg border border-slate-300 px-2.5 py-2 bg-white">' + propOpts + '</select></div></div>' +
+      '<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">' +
+      '<div><label class="block font-semibold mb-1">Linked Work Order (Optional)</label><select id="cal-m-wo" name="woId" class="w-full rounded-lg border border-slate-300 px-2.5 py-2 bg-white">' + woOpts + '</select></div>' +
+      '<div><label class="block font-semibold mb-1">Task / Category</label><select id="cal-m-task" name="taskName" class="w-full rounded-lg border border-slate-300 px-2.5 py-2 bg-white">' + taskOpts + '</select></div></div>' +
+      '<div class="grid grid-cols-1 sm:grid-cols-3 gap-3">' +
+      '<div class="sm:col-span-2"><label class="block font-semibold mb-1">Job Title / Summary</label><input id="cal-m-title" name="title" value="' + esc(defTitle) + '" placeholder="e.g. Swap kitchen faucet / Fall cleanup" class="w-full rounded-lg border border-slate-300 px-2.5 py-2" /></div>' +
+      '<div><label class="block font-semibold mb-1">Status</label><select name="status" class="w-full rounded-lg border border-slate-300 px-2.5 py-2 bg-white">' +
+      ['Scheduled', 'In Progress', 'Completed', 'Cancelled'].map(function (st) { return '<option' + (defStatus === st ? ' selected' : '') + '>' + st + '</option>'; }).join('') +
+      '</select></div></div>' +
+      '<div><label class="block font-semibold mb-1">Team Coordination Notes</label><textarea name="notes" rows="2" placeholder="Gate codes, parts needed, tenant timing notes..." class="w-full rounded-lg border border-slate-300 px-2.5 py-2">' + esc(defNotes) + '</textarea></div>' +
+      (isAdmin ? '<label class="inline-flex items-center gap-2 font-semibold text-slate-700"><input type="checkbox" name="notifyAssignee" /> Email schedule notice to assigned team member</label>' : '') +
+      '<div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">' +
+      (scheduleId
+        ? '<button type="button" data-action="cal-delete-schedule" data-id="' + esc(scheduleId) + '" class="px-3.5 py-2 rounded-lg text-red-600 border border-red-200 hover:bg-red-50 font-semibold">Delete</button>'
+        : '<span></span>') +
+      '<div class="flex gap-2">' +
+      '<button type="button" data-action="close-modal" class="px-4 py-2 rounded-lg border border-slate-300 font-semibold">Cancel</button>' +
+      '<button type="submit" class="px-5 py-2 rounded-lg bg-blue-700 text-white font-semibold">Save to Schedule</button></div></div>';
+
+    const allDayCb = document.getElementById('cal-m-allday');
+    const sInp = document.getElementById('cal-m-start');
+    const eInp = document.getElementById('cal-m-end');
+    function syncAllDayInputs() {
+      const off = allDayCb && allDayCb.checked;
+      if (sInp) sInp.disabled = off;
+      if (eInp) eInp.disabled = off;
+    }
+    if (allDayCb) allDayCb.addEventListener('change', syncAllDayInputs);
+    syncAllDayInputs();
+
+    const woSel = document.getElementById('cal-m-wo');
+    if (woSel) {
+      woSel.addEventListener('change', function () {
+        const w = STATE.byId.wo[woSel.value] || STATE.byId.calWo[woSel.value];
+        if (!w) return;
+        const pSel = document.getElementById('cal-m-prop');
+        const tSel = document.getElementById('cal-m-title');
+        if (pSel && w.Property_ID) pSel.value = w.Property_ID;
+        if (tSel && !tSel.value) tSel.value = w.Task_Category || w.Title || '';
+      });
+    }
+
+    form.onsubmit = async function (ev) {
+      ev.preventDefault();
+      const fd = new FormData(form);
+      const notifyCb = form.querySelector('[name="notifyAssignee"]');
+      const payload = {
+        scheduleId: scheduleId || '',
+        scheduleDate: fd.get('scheduleDate'),
+        allDay: Boolean(allDayCb && allDayCb.checked),
+        startTime: fd.get('startTime') || '',
+        endTime: fd.get('endTime') || '',
+        employeeId: fd.get('employeeId'),
+        propertyId: fd.get('propertyId'),
+        isOfficeWork: fd.get('propertyId') === 'OFFICE',
+        woId: fd.get('woId') || '',
+        taskName: fd.get('taskName') || 'General Maintenance',
+        title: fd.get('title') || fd.get('taskName') || 'Scheduled Job',
+        status: fd.get('status') || 'Scheduled',
+        notes: fd.get('notes') || '',
+        notifyAssignee: Boolean(notifyCb && notifyCb.checked)
+      };
+      setLoading(true, 'Saving schedule...');
+      try {
+        await apiCall('saveScheduleEvent', STATE.token, payload);
+        closeModal();
+        onDataMutated();
+        await loadCalendarView({ force: true });
+        showToast('Schedule saved!', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        setLoading(false);
+      }
+    };
+    openModal('modal-schedule-event');
+  }
+
+  function openCalendarItemDetail(kind, id) {
+    const isAdmin = STATE.user && (STATE.user.role === 'Owner' || STATE.user.role === 'Admin');
+    const head = document.getElementById('m-cal-detail-heading');
+    const body = document.getElementById('m-cal-detail-body');
+
+    if (kind === 'sched') {
+      const s = STATE.byId.sched[id];
+      if (!s) return;
+      const canEdit = isAdmin || (STATE.user && String(s.Employee_ID) === String(STATE.user.employeeId));
+      head.textContent = (s.Title || s.Task_Name || 'Scheduled Shift') + ' (' + s.Schedule_ID + ')';
+      body.innerHTML =
+        '<div class="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-1.5">' +
+        '<div><strong>When:</strong> ' + esc(s.Schedule_Date + ' • ' + formatTimeRangeLabel(s.Start_Time, s.End_Time, s.All_Day)) + '</div>' +
+        '<div><strong>Assigned:</strong> ' + esc(s.Employee_Name) + ' &bull; <strong>Status:</strong> ' + esc(s.Status) + '</div>' +
+        '<div><strong>Where:</strong> ' + esc(s.Property_Name) + (s.Property_Address && s.Property_Address !== s.Property_Name ? ' (' + esc(s.Property_Address) + ')' : '') + '</div>' +
+        (s.Gate_Lock_Notes ? '<div><strong>Access / Lock Notes:</strong> ' + esc(s.Gate_Lock_Notes) + '</div>' : '') +
+        (s.WO_ID ? '<div><strong>Work Order:</strong> ' + esc(s.WO_ID) + '</div>' : '') +
+        (s.Notes ? '<div class="pt-1 border-t border-slate-200"><strong>Notes:</strong> ' + esc(s.Notes) + '</div>' : '') +
+        '</div>' +
+        '<div class="flex flex-wrap justify-end gap-2 pt-2 border-t border-slate-100">' +
+        '<button type="button" data-action="cal-log-time" data-kind="sched" data-id="' + esc(s.Schedule_ID) + '" class="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold"><i class="fas fa-clock mr-1"></i>Log Time / Receipt</button>' +
+        (canEdit ? '<button type="button" data-action="cal-edit-schedule" data-id="' + esc(s.Schedule_ID) + '" class="px-3.5 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white font-semibold">Edit Schedule</button>' : '') +
+        '<button type="button" data-action="close-modal" class="px-3.5 py-2 rounded-lg border border-slate-300 font-semibold">Close</button></div>';
+    } else if (kind === 'wo') {
+      const w = STATE.byId.calWo[id] || STATE.byId.wo[id];
+      if (!w) return;
+      head.textContent = 'Work Order ' + w.WO_ID + ' — ' + w.Property_Name;
+      body.innerHTML =
+        '<div class="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-1.5">' +
+        '<div><strong>Due Date:</strong> ' + esc(w.Due_Date || w.Calendar_Date) + ' &bull; <strong>Urgency:</strong> ' + esc(w.Urgency) + ' &bull; <strong>Status:</strong> ' + esc(w.Status) + '</div>' +
+        '<div><strong>Assigned To:</strong> ' + esc(w.Assigned_To_Name || 'Unassigned') + '</div>' +
+        '<div><strong>Location:</strong> ' + esc(w.Property_Name) + (w.Unit_Room ? ' (' + esc(w.Unit_Room) + ')' : '') + ' &bull; <strong>Task:</strong> ' + esc(w.Task_Category) + '</div>' +
+        (w.Permission_To_Enter ? '<div><strong>Entry:</strong> ' + esc(w.Permission_To_Enter) + '</div>' : '') +
+        (w.Gate_Lock_Notes ? '<div><strong>Access Notes:</strong> ' + esc(w.Gate_Lock_Notes) + '</div>' : '') +
+        (w.Description ? '<div class="pt-1 border-t border-slate-200">' + esc(w.Description) + '</div>' : '') +
+        '</div>' +
+        '<div class="flex flex-wrap justify-end gap-2 pt-2 border-t border-slate-100">' +
+        '<button type="button" data-action="schedule-from-wo" data-id="' + esc(w.WO_ID) + '" class="px-3.5 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white font-semibold"><i class="fas fa-calendar-plus mr-1"></i>Schedule Time Slot</button>' +
+        '<button type="button" data-action="cal-log-time" data-kind="wo" data-id="' + esc(w.WO_ID) + '" class="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold"><i class="fas fa-tools mr-1"></i>Log Time</button>' +
+        (isAdmin ? '<button type="button" data-action="edit-wo" data-id="' + esc(w.WO_ID) + '" class="px-3.5 py-2 rounded-lg border border-slate-300 font-semibold">Edit WO</button>' : '') +
+        '</div>';
+    } else if (kind === 'log') {
+      const l = STATE.byId.calLog[id];
+      if (!l) return;
+      head.textContent = 'Logged Work ' + l.Log_ID + ' — ' + l.Property_Name;
+      body.innerHTML =
+        '<div class="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-1.5">' +
+        '<div><strong>Date &amp; Time:</strong> ' + esc(l.Work_Date + ' • ' + formatTimeRangeLabel(l.Start_Time, l.End_Time, !l.Start_Time)) + (l.Hours ? ' (' + esc(l.Hours) + 'h)' : '') + '</div>' +
+        '<div><strong>Team Member:</strong> ' + esc(l.Employee_Name) + '</div>' +
+        '<div><strong>Location:</strong> ' + esc(l.Property_Name) + ' &bull; <strong>Task:</strong> ' + esc(l.Task_Name) + '</div>' +
+        (l.WO_ID ? '<div><strong>Work Order:</strong> ' + esc(l.WO_ID) + '</div>' : '') +
+        (l.Notes ? '<div class="pt-1 border-t border-slate-200">' + esc(l.Notes) + '</div>' : '') +
+        '</div>' +
+        '<div class="flex justify-end gap-2 pt-2 border-t border-slate-100">' +
+        '<button type="button" data-action="close-modal" class="px-4 py-2 rounded-lg border border-slate-300 font-semibold">Close</button></div>';
+    }
+    openModal('modal-calendar-detail');
+  }
+
+  function prefillTimeEntryFromCalendar(kind, id) {
+    let item = null;
+    if (kind === 'sched') item = STATE.byId.sched[id];
+    else if (kind === 'wo') item = STATE.byId.calWo[id] || STATE.byId.wo[id];
+    if (!item) return;
+
+    closeModal();
+    switchTab('time-expenses');
+    setTimeout(function () {
+      const propId = item.Property_ID || '';
+      const propName = propId === 'OFFICE' ? 'Office / Admin (No House)' : (item.Property_Name || '');
+      selectWorkEntryProperty(propId, propName);
+
+      const dateEl = document.getElementById('we-date');
+      if (dateEl && (item.Schedule_Date || item.Due_Date)) dateEl.value = item.Schedule_Date || item.Due_Date;
+
+      const woEl = document.getElementById('we-wo');
+      if (woEl && item.WO_ID) woEl.value = item.WO_ID;
+
+      const taskEl = document.getElementById('we-task');
+      const targetTask = item.Task_Name || item.Task_Category || '';
+      if (taskEl && targetTask) {
+        const match = Array.prototype.some.call(taskEl.options, function (o) { return o.value === targetTask; });
+        if (match) taskEl.value = targetTask;
+      }
+      if (item.Start_Time) {
+        const sEl = document.getElementById('we-start-time');
+        if (sEl) sEl.value = item.Start_Time;
+      }
+      if (item.End_Time) {
+        const eEl = document.getElementById('we-end-time');
+        if (eEl) {
+          eEl.value = item.End_Time;
+          eEl.dispatchEvent(new Event('change'));
+        }
+      }
+    }, 80);
   }
 
   // =========================================================================
@@ -2959,6 +3730,11 @@
     const woSearch = document.getElementById('wo-filter-search');
     if (woSearch) woSearch.addEventListener('input', renderWorkOrdersList);
 
+    ['cal-filter-emp', 'cal-filter-prop', 'cal-layer-schedule', 'cal-layer-wo', 'cal-layer-logs'].forEach(function (id) {
+      const el = document.getElementById(id);
+      if (el) el.addEventListener('change', renderCalendarView);
+    });
+
     ['we-filter-status', 'we-filter-billing', 'we-filter-emp', 'we-filter-prop'].forEach(function (id) {
       const el = document.getElementById(id);
       if (el) el.addEventListener('change', loadTimeAndExpenses);
@@ -3117,7 +3893,76 @@
       } else if (action === 'open-wo-modal') {
         openWorkOrderModal('');
       } else if (action === 'edit-wo') {
+        closeModal();
         openWorkOrderModal(btn.getAttribute('data-id'));
+      } else if (action === 'schedule-from-wo') {
+        closeModal();
+        const woId = btn.getAttribute('data-id');
+        const w = STATE.byId.wo[woId] || STATE.byId.calWo[woId] || {};
+        openScheduleModal('', {
+          woId: woId,
+          propertyId: w.Property_ID || '',
+          employeeId: w.Assigned_Employee_ID || '',
+          taskName: w.Task_Category || 'General Maintenance',
+          title: w.Title || w.Task_Category || '',
+          notes: w.Description || '',
+          date: w.Due_Date || todayYmd()
+        });
+      } else if (action === 'cal-prev') {
+        const cur = STATE.calendarAnchorDate || todayYmd();
+        if (STATE.calendarMode === 'day') STATE.calendarAnchorDate = addDaysLocal(cur, -1);
+        else if (STATE.calendarMode === 'month') {
+          const dt = parseYmdLocal(cur);
+          dt.setMonth(dt.getMonth() - 1);
+          STATE.calendarAnchorDate = formatYmdLocal(dt);
+        } else STATE.calendarAnchorDate = addDaysLocal(cur, -7);
+        loadCalendarView();
+      } else if (action === 'cal-next') {
+        const cur = STATE.calendarAnchorDate || todayYmd();
+        if (STATE.calendarMode === 'day') STATE.calendarAnchorDate = addDaysLocal(cur, 1);
+        else if (STATE.calendarMode === 'month') {
+          const dt = parseYmdLocal(cur);
+          dt.setMonth(dt.getMonth() + 1);
+          STATE.calendarAnchorDate = formatYmdLocal(dt);
+        } else STATE.calendarAnchorDate = addDaysLocal(cur, 7);
+        loadCalendarView();
+      } else if (action === 'cal-today') {
+        STATE.calendarAnchorDate = todayYmd();
+        loadCalendarView();
+      } else if (action === 'cal-mode') {
+        STATE.calendarMode = btn.getAttribute('data-mode') || 'week';
+        loadCalendarView();
+      } else if (action === 'cal-jump-day') {
+        STATE.calendarAnchorDate = btn.getAttribute('data-date') || todayYmd();
+        STATE.calendarMode = 'day';
+        loadCalendarView();
+      } else if (action === 'open-schedule-modal') {
+        openScheduleModal('', {
+          date: btn.getAttribute('data-date') || '',
+          employeeId: btn.getAttribute('data-emp') || ''
+        });
+      } else if (action === 'cal-open-item') {
+        openCalendarItemDetail(btn.getAttribute('data-kind'), btn.getAttribute('data-id'));
+      } else if (action === 'cal-edit-schedule') {
+        closeModal();
+        openScheduleModal(btn.getAttribute('data-id'));
+      } else if (action === 'cal-delete-schedule') {
+        const sid = btn.getAttribute('data-id');
+        if (!confirm('Remove this scheduled job from the team calendar?')) return;
+        setLoading(true, 'Removing schedule item...');
+        try {
+          await apiCall('deleteScheduleEvent', STATE.token, sid);
+          closeModal();
+          onDataMutated();
+          await loadCalendarView({ force: true });
+          showToast('Schedule entry deleted.', 'success');
+        } catch (err) {
+          showToast(err.message, 'error');
+        } finally {
+          setLoading(false);
+        }
+      } else if (action === 'cal-log-time') {
+        prefillTimeEntryFromCalendar(btn.getAttribute('data-kind'), btn.getAttribute('data-id'));
       } else if (action === 'log-from-wo') {
         const woId = btn.getAttribute('data-id');
         switchTab('time-expenses');
@@ -3317,8 +4162,13 @@
       { Ledger_ID: 'LDG-4', Lease_ID: 'LSE-03', Tenant_ID: 'TNT-03', Tenant_Name: 'Juliana Espinoza', Property_ID: 'PROP-005', Property_Name: '843 Berkley', Entry_Date: '2026-11-01', Period_Month: '2026-05', Months_Covered: 1, Covered_Months_JSON: '', Entry_Type: 'Rent', Amount: 2700, Payment_Method: 'Zelle' }
     ],
     payrollHistory: [],
+    scheduleEvents: [
+      { Schedule_ID: 'SCH-1001', Schedule_Date: todayYmd(), Start_Time: '08:30', End_Time: '11:00', All_Day: false, Employee_ID: 'EMP-002', Employee_Name: 'Jason R.', Property_ID: 'PROP-001', Property_Name: '661 Berkley', WO_ID: 'WO-1001', Task_Name: 'Plumbing', Title: 'Kitchen sink slow drain', Notes: 'Bring 25ft auger & P-trap kit', Status: 'Scheduled' },
+      { Schedule_ID: 'SCH-1002', Schedule_Date: todayYmd(), Start_Time: '13:00', End_Time: '15:00', All_Day: false, Employee_ID: 'EMP-001', Employee_Name: 'Brian Gross', Property_ID: 'PROP-006', Property_Name: '710 42nd', WO_ID: 'WO-1002', Task_Name: 'HVAC', Title: 'Inspect furnace ignition issue', Notes: 'Meet HVAC tech if needed', Status: 'In Progress' }
+    ],
     seqWo: 1003,
-    seqInv: 1002
+    seqInv: 1002,
+    seqSched: 1003
   };
 
   const MOCK_API = {
@@ -3360,6 +4210,9 @@
     bootstrapApp: function () {
       const emp = MOCK_DB.employees.find(function (e) { return e.Employee_ID === MOCK_DB.currentEmpId; }) || MOCK_DB.employees[0];
       const isAdmin = emp.Role === 'Owner' || emp.Role === 'Admin';
+      const teamMembers = MOCK_DB.employees.map(function (e) {
+        return { Employee_ID: e.Employee_ID, Name: e.Name, Role: e.Role };
+      });
       const out = {
         authenticated: true,
         token: 'mock-token-' + emp.Employee_ID,
@@ -3371,6 +4224,7 @@
           allProperties: MOCK_DB.properties,
           tasks: MOCK_DB.tasks,
           allTasks: MOCK_DB.tasks,
+          teamMembers: teamMembers,
           employees: MOCK_DB.employees,
           billingRates: MOCK_DB.billingRates,
           openWorkOrdersCount: MOCK_DB.workOrders.filter(function (w) { return w.Status !== 'Completed' && w.Status !== 'Billed'; }).length
@@ -3387,10 +4241,12 @@
       const emp = MOCK_DB.employees.find(function (e) { return e.Employee_ID === MOCK_DB.currentEmpId; }) || MOCK_DB.employees[0];
       const isAdmin = emp.Role === 'Owner' || emp.Role === 'Admin';
       const o = opts || {};
+      const calSlice = MOCK_API.getTeamCalendar(t, { startDate: o.calendarStart || addDaysLocal(todayYmd(), -14), endDate: o.calendarEnd || addDaysLocal(todayYmd(), 35) });
       if (isAdmin) {
         return {
           roleScope: 'admin',
           workOrders: MOCK_API.getWorkOrders(t, { status: o.woStatus || 'Open', urgency: o.woUrgency || 'All' }),
+          calendar: calSlice,
           workLogsAndExpenses: MOCK_API.getWorkLogsAndExpenses(),
           billing: MOCK_API.getBillingDashboard(),
           rentRoll: MOCK_API.getRentRollData(t, { cycleType: o.rentCycleType || 'Academic', cycleLabel: o.rentCycleLabel || '26-27' }),
@@ -3401,9 +4257,53 @@
       return {
         roleScope: 'crew',
         workOrders: MOCK_API.getWorkOrders(t, { status: o.woStatus || 'Open', urgency: o.woUrgency || 'All' }),
+        calendar: calSlice,
         workLogsAndExpenses: workData,
         paystubs: MOCK_DB.payrollHistory
       };
+    },
+    getTeamCalendar: function (t, p) {
+      const o = p || {};
+      const s = o.startDate || addDaysLocal(todayYmd(), -14);
+      const e = o.endDate || addDaysLocal(todayYmd(), 35);
+      return {
+        startDate: s,
+        endDate: e,
+        teamMembers: MOCK_DB.employees.map(function (em) { return { Employee_ID: em.Employee_ID, Name: em.Name, Role: em.Role }; }),
+        scheduleEvents: MOCK_DB.scheduleEvents.filter(function (ev) { return ev.Schedule_Date >= s && ev.Schedule_Date <= e; }),
+        workOrders: MOCK_DB.workOrders.filter(function (w) { const d = w.Due_Date || todayYmd(); return w.Status !== 'Cancelled' && d >= s && d <= e; }).map(function (w) {
+          return Object.assign({}, w, { Calendar_Date: w.Due_Date || todayYmd() });
+        }),
+        workLogs: MOCK_DB.workLogs.filter(function (l) { return l.Work_Date >= s && l.Work_Date <= e; }).map(function (l) {
+          return { Log_ID: l.Log_ID, WO_ID: l.WO_ID, Work_Date: l.Work_Date, Employee_ID: l.Employee_ID, Employee_Name: l.Employee_Name, Property_ID: l.Property_ID, Property_Name: l.Property_Name, Task_Name: l.Task_Name, Start_Time: l.Start_Time || '', End_Time: l.End_Time || '', Hours: l.Hours, Notes: l.Notes };
+        })
+      };
+    },
+    saveScheduleEvent: function (t, p) {
+      const cur = MOCK_DB.employees.find(function (e) { return e.Employee_ID === MOCK_DB.currentEmpId; }) || MOCK_DB.employees[0];
+      const admin = cur.Role === 'Owner' || cur.Role === 'Admin';
+      const empId = admin ? (p.employeeId || cur.Employee_ID) : cur.Employee_ID;
+      const emp = MOCK_DB.employees.find(function (e) { return e.Employee_ID === empId; }) || cur;
+      const prop = p.propertyId === 'OFFICE'
+        ? { Property_ID: 'OFFICE', Property_Name: 'Office / Admin' }
+        : (MOCK_DB.properties.find(function (pr) { return pr.Property_ID === p.propertyId; }) || {});
+      const patch = {
+        Schedule_Date: p.scheduleDate, Start_Time: p.allDay ? '' : p.startTime, End_Time: p.allDay ? '' : p.endTime,
+        All_Day: Boolean(p.allDay), Employee_ID: emp.Employee_ID, Employee_Name: emp.Name,
+        Property_ID: prop.Property_ID || '', Property_Name: prop.Property_Name || '',
+        WO_ID: p.woId || '', Task_Name: p.taskName || '', Title: p.title || '', Notes: p.notes || '', Status: p.status || 'Scheduled'
+      };
+      if (p.scheduleId) {
+        const ex = MOCK_DB.scheduleEvents.find(function (s) { return s.Schedule_ID === p.scheduleId; });
+        if (ex) { Object.assign(ex, patch); return ex; }
+      }
+      const rec = Object.assign({ Schedule_ID: 'SCH-' + (MOCK_DB.seqSched++) }, patch);
+      MOCK_DB.scheduleEvents.push(rec);
+      return rec;
+    },
+    deleteScheduleEvent: function (t, id) {
+      MOCK_DB.scheduleEvents = MOCK_DB.scheduleEvents.filter(function (s) { return s.Schedule_ID !== id; });
+      return { ok: true, scheduleId: id };
     },
     refreshWorkspaceCache: function () {
       const boot = MOCK_API.bootstrapApp();
